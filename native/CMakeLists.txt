@@ -51,7 +51,6 @@ if(MARIGOLD_WITH_VULKAN)
                 -o "${SPIRV}" "${SOURCE}"
             DEPENDS "${SOURCE}" ${INFERBRIDGE_MODEL_SHADER_DEPENDENCIES}
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/indexing.h"
-                "${INFERBRIDGE_MODEL_SHADER_DIR}/conv2d_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/linear_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/project_tokens_common.glsl"
                 "${INFERBRIDGE_MODEL_SHADER_DIR}/conv_transpose_nonoverlap_common.glsl"
@@ -60,38 +59,35 @@ if(MARIGOLD_WITH_VULKAN)
             OUTPUT "${HEADER}"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${SPIRV}"
                 "-DOUTPUT=${HEADER}" "-DVARIABLE=marigold_${NAME}_spv"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-            DEPENDS "${SPIRV}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
+                -P "${INFERBRIDGE_EMBED_SCRIPT}"
+            DEPENDS "${SPIRV}" "${INFERBRIDGE_EMBED_SCRIPT}"
             VERBATIM)
         set(MARIGOLD_SHADER_HEADERS
             ${MARIGOLD_SHADER_HEADERS} "${HEADER}" PARENT_SCOPE)
     endfunction()
     foreach(SHADER
             add_scaled add add_position bilinear_align_true
-            bilinear_align_true_image bmm bmm_score_half bmm_value_half
-            conv2d conv2d_pointwise_gemm conv2d8 conv2d_half conv2d8_half conv2d8_tiled
-            conv2d8_stride2_tiled conv2d8_stride2_tiled_half
-            conv2d8_tiled16x8 conv2d8_tiled16x8_half
-            conv2d_winograd
-            conv_transpose_nonoverlap conv_transpose_nonoverlap_half
-            elementwise gelu layer_norm linear linear16 linear_half
-            linear16_half linear_vec8 linear_vec8_half prepare_tokens position_bicubic project_tokens
-            project_tokens_half relu softmax_lastdim softmax_lastdim_half
-            group_norm group_norm_silu silu nearest concatenate add_channel nchw_tokens
-            geglu attention_scores attention_values attention_bmm preprocess_rgb
+            bilinear_align_true_image
+            elementwise gelu layer_norm linear linear16
+            linear_vec8 prepare_tokens position_bicubic project_tokens
+            project_tokens_half relu
+            group_norm silu nearest concatenate add_channel nchw_tokens
+            geglu preprocess_rgb
             preprocess_texture seeded_noise
             posterior_sample scale_values depth_output scheduler_target
             depth_minimum normalize_depth depth_to_image
             ddim_step)
         marigold_compile_shader(${SHADER})
     endforeach()
-    foreach(SHARED_SHADER quantize_rows_int8 linear_int8_tiled)
-        inferbridge_compile_native_support_shader(
-            NAME "${SHARED_SHADER}" PREFIX marigold
-            GENERATED_DIR "${MARIGOLD_GENERATED_DIR}"
-            EMBED_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_binary.cmake"
-            OUT_VAR MARIGOLD_SHADER_HEADERS)
-    endforeach()
+    inferbridge_compile_convolution_shaders(
+        PREFIX marigold GENERATED_DIR "${MARIGOLD_GENERATED_DIR}"
+        OUT_VAR MARIGOLD_SHADER_HEADERS)
+    inferbridge_compile_linear_shaders(
+        PREFIX marigold GENERATED_DIR "${MARIGOLD_GENERATED_DIR}"
+        OUT_VAR MARIGOLD_SHADER_HEADERS)
+    inferbridge_compile_attention_shaders(
+        PREFIX marigold GENERATED_DIR "${MARIGOLD_GENERATED_DIR}"
+        OUT_VAR MARIGOLD_SHADER_HEADERS)
 endif()
 
 add_library(marigold_model STATIC
@@ -164,8 +160,6 @@ target_include_directories(marigold_size_probe PRIVATE include)
 target_link_libraries(marigold_size_probe PRIVATE marigold_native)
 
 if(MARIGOLD_WITH_VULKAN)
-    add_executable(marigold_attention_probe tools/attention_probe.cpp)
-    target_link_libraries(marigold_attention_probe PRIVATE marigold_model)
     add_executable(marigold_gpu_fixture_probe tools/gpu_fixture_probe.cpp)
     target_link_libraries(marigold_gpu_fixture_probe PRIVATE marigold_model)
 endif()

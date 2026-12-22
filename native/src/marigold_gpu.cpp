@@ -97,50 +97,6 @@ public:
     GpuImage run(
         const float* rgb, std::uint32_t width, std::uint32_t height,
         const float* target_noise, bool full_v1) {
-        if (winograd_selected_) {
-            return run_impl(rgb, width, height, target_noise, full_v1);
-        }
-        const bool available = tensor(
-            vae_, "decoder.up_blocks.3.resnets.0.conv1.weight")
-                .winograd_buffer.handle() != VK_NULL_HANDLE;
-        if (!available) {
-            winograd_enabled_ = false;
-            winograd_selected_ = true;
-            return run_impl(rgb, width, height, target_noise, full_v1);
-        }
-        winograd_enabled_ = false;
-        GpuImage direct_warmup =
-            run_impl(rgb, width, height, target_noise, full_v1);
-        winograd_enabled_ = true;
-        GpuImage winograd_warmup =
-            run_impl(rgb, width, height, target_noise, full_v1);
-        winograd_enabled_ = false;
-        const auto direct_start = std::chrono::steady_clock::now();
-        GpuImage direct =
-            run_impl(rgb, width, height, target_noise, full_v1);
-        const double direct_time =
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - direct_start).count();
-        winograd_enabled_ = true;
-        const auto winograd_start = std::chrono::steady_clock::now();
-        GpuImage winograd =
-            run_impl(rgb, width, height, target_noise, full_v1);
-        const double winograd_time =
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - winograd_start).count();
-        winograd_enabled_ = winograd_time < direct_time * 0.98;
-        winograd_selected_ = true;
-        if (!winograd_enabled_) {
-            unet_.discard_winograd();
-            vae_.discard_winograd();
-            return direct;
-        }
-        return winograd;
-    }
-
-    GpuImage run_impl(
-        const float* rgb, std::uint32_t width, std::uint32_t height,
-        const float* target_noise, bool full_v1) {
         const std::uint32_t latent_width = width / 8;
         const std::uint32_t latent_height = height / 8;
         const std::uint32_t latent_count =
@@ -167,8 +123,6 @@ public:
     GpuImage run_device(
         VulkanBuffer rgb, std::uint32_t width, std::uint32_t height,
         VulkanBuffer target_buffer, bool full_v1) {
-        winograd_selected_ = true;
-        winograd_enabled_ = false;
         const std::uint32_t latent_width = width / 8;
         const std::uint32_t latent_height = height / 8;
         const std::uint32_t latent_count =
@@ -277,7 +231,7 @@ private:
                 kernel.int8_buffer, kernel.int8_scales, bias,
                 input.tokens, input.dimensions, output_dimensions);
         } else {
-            const bool half_weight = context_.subgroup_size() == 32 &&
+            const bool half_weight =
                 kernel.half_buffer.handle() != VK_NULL_HANDLE;
             operators_.linear(output.buffer, input.buffer,
                 half_weight ? kernel.half_buffer : kernel.buffer, bias,
@@ -299,7 +253,6 @@ private:
                 sizeof(float)),
             input.tokens, output_dimensions};
         const bool half_weight =
-            context_.subgroup_size() == 32 &&
             kernel.half_buffer.handle() != VK_NULL_HANDLE;
         if (model.uses_int8_weights() &&
             kernel.int8_buffer.handle() != VK_NULL_HANDLE) {
@@ -338,25 +291,15 @@ private:
                 std::uint64_t(output_channels) * output_width *
                 output_height * sizeof(float)),
             output_channels, output_height, output_width};
-        const bool winograd =
-            winograd_enabled_ &&
-            kernel_size == 3 && stride == 1 &&
-            pad_before == 1 && pad_after == 1 &&
-            kernel.winograd_buffer.handle() != VK_NULL_HANDLE;
         const bool half_weight =
-            !winograd && kernel_size == 3 &&
-            kernel.half_buffer.handle() != VK_NULL_HANDLE &&
-            context_.subgroup_size() == 32 &&
-            ((stride == 1 && pad_before == 1 && pad_after == 1) ||
-             stride == 2);
+            kernel.half_buffer.handle() != VK_NULL_HANDLE;
         operators_.conv2d_asymmetric(
             output.buffer, input.buffer,
-            winograd ? kernel.winograd_buffer :
-                (half_weight ? kernel.half_buffer : kernel.buffer),
+            half_weight ? kernel.half_buffer : kernel.buffer,
             bias_name.empty() ? zero_bias_ : tensor(model, bias_name).buffer,
             input.width, input.height, input.channels, output_channels,
             kernel_size, stride, pad_before, pad_after,
-            !bias_name.empty(), winograd, half_weight);
+            !bias_name.empty(), half_weight);
         return output;
     }
 
@@ -437,22 +380,17 @@ private:
         group_norm(
             vae_, hidden, prefix + ".norm2.weight",
             prefix + ".norm2.bias", 1.0e-6f, true);
-        hidden = conv(
+        result = conv(
             vae_, std::move(hidden), prefix + ".conv2.weight",
             prefix + ".conv2.bias");
         if (tensor_exists(vae_, prefix + ".conv_shortcut.weight")) {
-            GpuImage residual = conv(
+            input = conv(
                 vae_, std::move(input), prefix + ".conv_shortcut.weight",
                 prefix + ".conv_shortcut.bias", 1, 0, 0);
-            operators_.add(
-                hidden.buffer, hidden.buffer, residual.buffer,
-                static_cast<std::uint32_t>(elements(hidden)));
-        } else {
-            operators_.add(
-                hidden.buffer, hidden.buffer, input.buffer,
-                static_cast<std::uint32_t>(elements(hidden)));
         }
-        result = std::move(hidden);
+        operators_.add(
+            result.buffer, result.buffer, input.buffer,
+            static_cast<std::uint32_t>(elements(result)));
         });
         return result;
     }
@@ -705,22 +643,17 @@ private:
         group_norm(
             unet_, hidden, prefix + ".norm2.weight",
             prefix + ".norm2.bias", 1.0e-5f, true);
-        hidden = conv(
+        result = conv(
             unet_, std::move(hidden), prefix + ".conv2.weight",
             prefix + ".conv2.bias");
         if (tensor_exists(unet_, prefix + ".conv_shortcut.weight")) {
-            GpuImage residual = conv(
+            input = conv(
                 unet_, std::move(input), prefix + ".conv_shortcut.weight",
                 prefix + ".conv_shortcut.bias", 1, 0, 0);
-            operators_.add(
-                hidden.buffer, hidden.buffer, residual.buffer,
-                static_cast<std::uint32_t>(elements(hidden)));
-        } else {
-            operators_.add(
-                hidden.buffer, hidden.buffer, input.buffer,
-                static_cast<std::uint32_t>(elements(hidden)));
         }
-        result = std::move(hidden);
+        operators_.add(
+            result.buffer, result.buffer, input.buffer,
+            static_cast<std::uint32_t>(elements(result)));
         });
         return result;
     }
@@ -855,8 +788,6 @@ private:
     }
 
     VulkanContext& context_;
-    bool winograd_enabled_ = false;
-    bool winograd_selected_ = false;
     GpuModel& unet_;
     GpuModel& vae_;
     VulkanOperators& operators_;

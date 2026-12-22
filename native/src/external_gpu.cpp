@@ -227,16 +227,14 @@ public:
             VulkanSemaphore signal = context_.import_d3d12_fence(
                 reinterpret_cast<void*>(request.signal_fence_handle),
                 request.signal_fence_value);
-            VulkanBuffer rgb;
-            VulkanBuffer target;
-            VulkanSubmission preprocessing;
-            try {
-                preprocessing = context_.batch_async(
-                    std::move(wait), {}, [&] {
+            // One continuous sequence: the diffusion and VAE stages reach the
+            // GPU while later ones are recorded, and every tensor stays on it.
+            VulkanSubmission submission = context_.sequence_async(
+                std::move(wait), std::move(signal), [&] {
                     context_.acquire_external_image(
                         input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_ACCESS_SHADER_READ_BIT);
-                    rgb = context_.create_device_buffer(
+                    VulkanBuffer rgb = context_.create_device_buffer(
                         std::uint64_t(processing_width) * processing_height *
                         3 * sizeof(float));
                     operators_.preprocess_texture(
@@ -245,55 +243,17 @@ public:
                     const std::uint32_t noise_count =
                         4u * (processing_width / 8u) *
                         (processing_height / 8u);
-                    target = context_.create_device_buffer(
+                    VulkanBuffer target = context_.create_device_buffer(
                         std::uint64_t(noise_count) * sizeof(float));
                     operators_.seeded_noise(target, noise_count, request.seed);
                     context_.release_external_image(
                         input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_ACCESS_SHADER_READ_BIT);
-                    });
-                preprocessing.wait();
-                preprocessing = {};
-                if (stage_diagnostics_enabled())
-                    std::fprintf(
-                        stderr, "marigold-stage: preprocess/noise complete\n");
-            } catch (const std::exception& error) {
-                throw std::runtime_error(
-                    std::string("Marigold preprocess/noise stage failed: ") +
-                    error.what());
-            }
-            // The graph's existing bounded batches keep the diffusion
-            // intermediates device-resident while allowing completed
-            // operator groups to recycle memory. This wait occurs only on
-            // the persistent harness worker, never in public submit().
-            VulkanBuffer depth;
-            try {
-                depth = graph_.infer_device(
-                    std::move(rgb), processing_width, processing_height,
-                    std::move(target));
-                if (stage_diagnostics_enabled())
-                    std::fprintf(
-                        stderr, "marigold-stage: bounded graph complete\n");
-            } catch (const std::exception& error) {
-                throw std::runtime_error(
-                    std::string("Marigold bounded diffusion/VAE stage failed: ") +
-                    error.what());
-            }
-            try {
-                operators_.normalize_depth(
-                    depth, processing_width * processing_height);
-                if (stage_diagnostics_enabled())
-                    std::fprintf(
-                        stderr, "marigold-stage: normalization complete\n");
-            } catch (const std::exception& error) {
-                throw std::runtime_error(
-                    std::string("Marigold normalization stage failed: ") +
-                    error.what());
-            }
-            VulkanSubmission submission;
-            try {
-                submission = context_.batch_async(
-                    {}, std::move(signal), [&] {
+                    VulkanBuffer depth = graph_.infer_device(
+                        std::move(rgb), processing_width, processing_height,
+                        std::move(target));
+                    operators_.normalize_depth(
+                        depth, processing_width * processing_height);
                     context_.acquire_external_image(
                         output, VK_IMAGE_LAYOUT_GENERAL,
                         VK_ACCESS_SHADER_WRITE_BIT);
@@ -302,15 +262,7 @@ public:
                     context_.release_external_image(
                         output, VK_IMAGE_LAYOUT_GENERAL,
                         VK_ACCESS_SHADER_WRITE_BIT);
-                    });
-                if (stage_diagnostics_enabled())
-                    std::fprintf(
-                        stderr, "marigold-stage: final output submitted\n");
-            } catch (const std::exception& error) {
-                throw std::runtime_error(
-                    std::string("Marigold final R32 output stage failed: ") +
-                    error.what());
-            }
+                });
             return std::make_shared<ExternalJobImpl>(
                 shared_from_this(), std::move(submission), lifetime_);
         } catch (...) {
